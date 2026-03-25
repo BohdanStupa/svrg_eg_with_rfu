@@ -23,36 +23,25 @@ import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
 
-from src.algorithms_settings import (VARIANTS_KORPELEVICH, VARIANTS_POPOV,
-                                     SVRG_VARIANTS)
+from src.alg_settings import STYLE_BY_LABEL
 
+
+FIG_WIDTH = 8
+FIG_HEIGHT = 5.5
+MARK_EVERY = 300
+SMOOTH_DEFAULT = 25
+ZERO_FLOOR = 1e-8
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Shared style registry
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _get_style(label: str) -> dict:
-    """Look up visual style for *label* from the algorithm-settings tuples.
-    Tuple layout:
-        (label, color, linestyle, marker, lw, ...)
-    """
-    for v in SVRG_VARIANTS:
-        if v[0] in label:
-            style = dict(color=v[1], lw=v[4], ls=v[2], zorder=5)
-            if v[3]:
-                style['marker']     = v[3]
-                style['markevery']  = 300
-                style['markersize'] = 6
-            return style
-    for v in VARIANTS_KORPELEVICH + VARIANTS_POPOV:
-        if v[0] in label:
-            style = dict(color=v[1], lw=v[4], ls=v[2], zorder=2)
-            if v[3]:
-                style['marker']     = v[3]
-                style['markevery']  = 300
-                style['markersize'] = 6
-            return style
-    return dict(color='gray', lw=1.2, ls='-', zorder=1)
+    """Look up visual style for *label* from the algorithm settings registry."""
+    style = STYLE_BY_LABEL.get(label)
+    if style is not None:
+        return style
+    return dict(color="gray", lw=1.2, ls="-", zorder=1)
 
 
 def _build_legend_handles(all_results: dict) -> tuple:
@@ -279,58 +268,135 @@ def _draw_metric(ax, all_results, key, ylabel, title, K, smooth_w=25, target_eps
     ax.grid(True, which='both', alpha=0.25, lw=0.4)
 
 
-def _add_legend(fig, ax, all_results) -> None:
+_legend_already_saved: set = set()
+
+
+def _save_legend_image(all_results: dict, save_path: str) -> None:
+    """Save a standalone PNG containing only the legend (no axes/plot).
+
+    Writes the file at most once per save_path per process run.
+    """
+    if save_path in _legend_already_saved:
+        return
+    _legend_already_saved.add(save_path)
+
+    handles, labels = _build_legend_handles(all_results)
+    n = len(labels)
+
+    # Create a minimal figure just for the legend
+    fig_leg = plt.figure(figsize=(max(6, 0.12 * max(len(l) for l in labels)), max(1.5, 0.38 * n)))
+    fig_leg.legend(handles, labels, loc='center', ncol=1, fontsize=10,
+                   framealpha=0.95, edgecolor='gray', borderpad=1.0,
+                   handlelength=3.0, handletextpad=0.8, labelspacing=0.6)
+    fig_leg.savefig(save_path, dpi=250, bbox_inches='tight', format='png')
+    print(f"  Saved legend: {save_path}")
+    plt.close(fig_leg)
+
+
+def _add_legend(fig, ax, all_results, legend_save_path=None) -> None:
     handles, labels = _build_legend_handles(all_results)
     # Remove any per-axes legend that matplotlib may have auto-created
     ax_legend = ax.get_legend()
     if ax_legend is not None:
         ax_legend.remove()
-    # Place the legend below the axes using the figure-level legend
-    fig.legend(handles, labels, loc='upper center', ncol=1, fontsize=9,
-               bbox_to_anchor=(0.5, 0.0), framealpha=0.9, edgecolor='gray',
-               borderaxespad=1.0)
+
+    if len(all_results) > 2 and legend_save_path is not None:
+        # Many algorithms: save legend to a separate image, keep figure clean
+        _save_legend_image(all_results, legend_save_path)
+    else:
+        # Few algorithms: place the legend below the axes on the figure
+        fig.legend(handles, labels, loc='upper center', ncol=1, fontsize=9,
+                   bbox_to_anchor=(0.5, 0.0), framealpha=0.9, edgecolor='gray',
+                   borderaxespad=1.0)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # (b–d) Convergence figures
 # ─────────────────────────────────────────────────────────────────────────────
-def _make_metric_figure(all_results: dict) -> tuple:
-    n_legend = len(all_results)
-    legend_height = max(1.2, 0.35 * n_legend)
-    fig, ax = plt.subplots(figsize=(8, 5.5 + legend_height))
-    fig.subplots_adjust(bottom=legend_height / (5.5 + legend_height))
+def _make_metric_figure(all_results: dict, external_legend: bool = False) -> tuple:
+    if external_legend:
+        # Legend will be saved to a separate file — no extra vertical space needed
+        fig, ax = plt.subplots(figsize=(8, 5.5))
+    else:
+        n_legend = len(all_results)
+        legend_height = max(1.2, 0.35 * n_legend)
+        fig, ax = plt.subplots(figsize=(8, 5.5 + legend_height))
+        fig.subplots_adjust(bottom=legend_height / (5.5 + legend_height))
     return fig, ax
 
 
-def plot_dual_gap(all_results: dict, K: int, save_path=None, target_epsilon=None) -> plt.Figure:
-    fig, ax = _make_metric_figure(all_results)
+def plot_dual_gap(all_results: dict, K: int, save_path=None, target_epsilon=None,
+                  legend_save_path=None) -> plt.Figure:
+    external = len(all_results) > 2 and legend_save_path is not None
+    fig, ax = _make_metric_figure(all_results, external_legend=external)
     _draw_metric(ax, all_results, key='dual_gap', ylabel='Expected Empirical Dual Gap',
                  title='Expected Modified Dual Gap Function', K=K, target_epsilon=target_epsilon,
                  auto_xlim=False)
-    _add_legend(fig, ax, all_results)
-    fig.tight_layout(rect=[0, fig.subplotpars.bottom, 1, 1])
+    _add_legend(fig, ax, all_results, legend_save_path=legend_save_path)
+    if external:
+        fig.tight_layout()
+    else:
+        fig.tight_layout(rect=[0, fig.subplotpars.bottom, 1, 1])
+    _savefig(fig, save_path)
+    return fig
+
+def plot_step_sizes(all_results: dict, K: int, save_path=None,
+                    legend_save_path=None) -> plt.Figure:
+    external = len(all_results) > 2 and legend_save_path is not None
+    fig, ax = _make_metric_figure(all_results, external_legend=external)
+    _draw_metric(ax, all_results, key='step_sizes', ylabel='Step size',
+                 title='Step size schedule', K=K,  auto_xlim=False)
+    _add_legend(fig, ax, all_results, legend_save_path=legend_save_path)
+    if external:
+        fig.tight_layout()
+    else:
+        fig.tight_layout(rect=[0, fig.subplotpars.bottom, 1, 1])
+    _savefig(fig, save_path)
+    return fig
+
+def plot_Nks(all_results: dict, K: int, save_path=None,
+             legend_save_path=None) -> plt.Figure:
+    external = len(all_results) > 2 and legend_save_path is not None
+    fig, ax = _make_metric_figure(all_results, external_legend=external)
+    _draw_metric(ax, all_results, key='Nks', ylabel='N',
+                 title='RFU Steps size N_k', K=K,  auto_xlim=False)
+    _add_legend(fig, ax, all_results, legend_save_path=legend_save_path)
+    if external:
+        fig.tight_layout()
+    else:
+        fig.tight_layout(rect=[0, fig.subplotpars.bottom, 1, 1])
     _savefig(fig, save_path)
     return fig
 
 
-def plot_infeasibility_y(all_results: dict, K: int, save_path=None, target_epsilon=None) -> plt.Figure:
-    fig, ax = _make_metric_figure(all_results)
+def plot_infeasibility_y(all_results: dict, K: int, save_path=None, target_epsilon=None,
+                         legend_save_path=None) -> plt.Figure:
+    external = len(all_results) > 2 and legend_save_path is not None
+    fig, ax = _make_metric_figure(all_results, external_legend=external)
     _draw_metric(ax, all_results, key='inf_y', ylabel=r'Averaged $\sum g_i^+(y)$',
                  title='Infeasibility Gap (Player 1)', K=K,
                  auto_xlim=True)
-    _add_legend(fig, ax, all_results)
-    fig.tight_layout(rect=[0, fig.subplotpars.bottom, 1, 1])
+    _add_legend(fig, ax, all_results, legend_save_path=legend_save_path)
+    if external:
+        fig.tight_layout()
+    else:
+        fig.tight_layout(rect=[0, fig.subplotpars.bottom, 1, 1])
     _savefig(fig, save_path)
     return fig
 
 
-def plot_infeasibility_z(all_results: dict, K: int, save_path=None, target_epsilon=None) -> plt.Figure:
-    fig, ax = _make_metric_figure(all_results)
+def plot_infeasibility_z(all_results: dict, K: int, save_path=None, target_epsilon=None,
+                         legend_save_path=None) -> plt.Figure:
+    external = len(all_results) > 2 and legend_save_path is not None
+    fig, ax = _make_metric_figure(all_results, external_legend=external)
     _draw_metric(ax, all_results, key='inf_z', ylabel=r'Averaged $\sum g_i^+(z)$',
                  title='Infeasibility Gap (Player 2)', K=K,
                  auto_xlim=True)
-    _add_legend(fig, ax, all_results)
-    fig.tight_layout(rect=[0, fig.subplotpars.bottom, 1, 1])
+    _add_legend(fig, ax, all_results, legend_save_path=legend_save_path)
+    if external:
+        fig.tight_layout()
+    else:
+        fig.tight_layout(rect=[0, fig.subplotpars.bottom, 1, 1])
     _savefig(fig, save_path)
     return fig
 
@@ -383,7 +449,14 @@ def plot_wall_clock(all_times: dict, n_seeds: int, save_path=None) -> plt.Figure
 # ─────────────────────────────────────────────────────────────────────────────
 # Trajectory plot
 # ─────────────────────────────────────────────────────────────────────────────
-def plot_trajectories(traj_results: dict, problem, save_path=None) -> plt.Figure:
+def plot_trajectories(
+    traj_results: dict, 
+    problem, 
+    directory_path: str, 
+    trajectory_by_alg_variant_path:str, 
+    main_label:str,
+    ext:str,
+) -> plt.Figure:
     import matplotlib.colors as mcolors
     from matplotlib.collections import LineCollection
 
@@ -416,13 +489,13 @@ def plot_trajectories(traj_results: dict, problem, save_path=None) -> plt.Figure
             if n < 2: continue
             st     = _get_style(label)
             base_c = mcolors.to_rgb(st['color'])
-            pale   = tuple(0.85 + 0.15 * c for c in base_c)
+            pale   = tuple(base_c)
 
             points   = coords.reshape(-1, 1, 2)
             segments = np.concatenate([points[:-1], points[1:]], axis=1)
             t_vals   = np.linspace(0.0, 1.0, n - 1)
             colors_seg = [tuple(pale[c] + t * (base_c[c] - pale[c]) for c in range(3)) for t in t_vals]
-            lc = LineCollection(segments, colors=colors_seg, linewidths=st.get('lw', 1.6), linestyle=st.get('ls', '-'), zorder=4, alpha=1)
+            lc = LineCollection(segments, colors=colors_seg, linewidths=st.get('lw', 2.2), linestyle=st.get('ls', '-'), zorder=4, alpha=1)
             ax.add_collection(lc)
             ax.scatter(coords[:, 0], coords[:, 1], color=st['color'], s=12, zorder=6, alpha=0.9, edgecolors='white', linewidths=0.4)
 
@@ -467,7 +540,7 @@ def plot_trajectories(traj_results: dict, problem, save_path=None) -> plt.Figure
     ax_y  = fig_y.add_subplot(111)
     _plot_player(ax_y, feasible_y, 'Player 1 space  (y₁ vs y₂)', slice(0, 2), 'y', g_y_grid, 'black', results_to_draw=traj_results)
     h, l = _legend(traj_results)
-    ax_y.legend(h, l, loc='upper center', ncol=1, fontsize=9, bbox_to_anchor=(0.5, -0.1), framealpha=0.9)
+    # ax_y.legend(h, l, loc='upper center', ncol=1, fontsize=9, bbox_to_anchor=(0.5, -0.1), framealpha=0.9)
     fig_y.suptitle('Iterate Trajectories (Running Average)', fontsize=13)
     fig_y.tight_layout()
 
@@ -475,19 +548,18 @@ def plot_trajectories(traj_results: dict, problem, save_path=None) -> plt.Figure
     ax_z  = fig_z.add_subplot(111)
     _plot_player(ax_z, feasible_z, 'Player 2 space  (z₁ vs z₂)', slice(2, 4), 'z', g_z_grid, 'navy', results_to_draw=traj_results)
     h, l = _legend(traj_results)
-    ax_z.legend(h, l, loc='upper center', ncol=1, fontsize=9, bbox_to_anchor=(0.5, -0.1), framealpha=0.9)
+    # ax_z.legend(h, l, loc='upper center', ncol=1, fontsize=9, bbox_to_anchor=(0.5, -0.1), framealpha=0.9)
     fig_z.suptitle('Iterate Trajectories (Running Average)', fontsize=13)
     fig_z.tight_layout()
 
-    if save_path:
-        base, ext = os.path.splitext(save_path)
-        _savefig(fig_y, base + '_y' + ext)
-        _savefig(fig_z, base + '_z' + ext)
+    if main_label:
+        _savefig(fig_y, f"{directory_path}/{main_label}_y{ext}")
+        _savefig(fig_z, f"{directory_path}/{main_label}_z{ext}")
 
         for label, res_dict in traj_results.items():
             if 'avg_iterates' not in res_dict: continue
             single = {label: res_dict}
-            safe   = label.replace(' ', '_')
+            safe_label   = label.replace(' ', '_')
 
             for player_tag, feasible_grid, g_grid, dim_slice, lc in [
                 ('y', feasible_y, g_y_grid, slice(0, 2), 'black'),
@@ -500,7 +572,7 @@ def plot_trajectories(traj_results: dict, problem, save_path=None) -> plt.Figure
                 ax_s.legend(h, l, loc='upper center', ncol=1, fontsize=9, bbox_to_anchor=(0.5, -0.1), framealpha=0.9)
                 fig_s.suptitle(f'Iterate Trajectory – {label}', fontsize=13)
                 fig_s.tight_layout()
-                _savefig(fig_s, base + f'_{safe}_{player_tag}' + ext)
+                _savefig(fig_s, f"{trajectory_by_alg_variant_path}/{safe_label}_{player_tag}{ext}")
                 plt.close(fig_s)
 
     plt.close(fig_z)

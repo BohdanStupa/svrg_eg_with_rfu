@@ -4,6 +4,17 @@ problem.py
 Defines the GameProblem interface and two concrete problem instances for
 the zero-sum matrix game simulation (arxiv:2509.12613).
 
+USAGE — switching problems requires changing exactly ONE line:
+
+    from src.problem import ProblemPaper          # paper setup (p.24), d=2
+    from src.problem import ProblemOriginal        # original shifted setup, d=2
+    from src.problem import ProblemHighDim         # configurable d (default 10)
+
+    problem = ProblemPaper()              # ← only this line changes
+    problem = ProblemHighDim(d=10)        # higher-dimensional variant
+    # Pass `problem` to every algorithm and plotting function.
+    # NOTE: trajectory and feasible-set plots require d=2.
+
 Interface
 ---------
 Every algorithm and plotting function receives a GameProblem instance and
@@ -14,8 +25,10 @@ calls its methods. No file needs to import problem data directly.
     problem.sample_oracle1()          – draw (i,j) for Oracle 1
     problem.F_xi_oracle1(u, i, j)    – stochastic matrix-part oracle
     problem.F_noisy(u)                – additive-noise oracle (Nedic)
-    problem.constraint_values_y(y)   – g_i(y) values, shape (M,)
-    problem.constraint_values_z(z)   – g_i(z) values, shape (M,)
+    problem.constraint_values_y(y)       – g_i(y) values, shape (M,)
+    problem.constraint_values_z(z)       – g_i(z) values, shape (M,)
+    problem.constraint_subgrad_y(y, idx) – (g_value, full_2d_subgradient) for y-constraint
+    problem.constraint_subgrad_z(z, idx) – (g_value, full_2d_subgradient) for z-constraint
     problem.dual_gap(u)               – stationarity residual metric
     problem.infeasibility_y(u)        – Σ max(0, g_i(y))
     problem.infeasibility_z(u)        – Σ max(0, g_i(z))
@@ -32,17 +45,21 @@ calls its methods. No file needs to import problem data directly.
 import numpy as np
 
 
+class Problem:
+    ...
+
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Base class — interface + shared method implementations
 # ─────────────────────────────────────────────────────────────────────────────
 
-class GameProblem:
+class GameProblem(Problem):
     """
-    Interface for a zero-sum matrix game on the box [-1,1]^{2d} with
-    per-player quadratic constraints.
+    Interface for a zero-sum matrix game on the box [-1,1]^{2d} with per-player quadratic constraints.
 
     Problem:
-        min_y max_z  y^T A z  +  (bias terms that vanish at u★)
+        min_y max_z  y^T A z  +  (bias terms)
         s.t.  y ∈ [-1,1]^d,   g_i^y(y) = y^T By[i] y + cy[i]^T y - dy[i] ≤ 0
               z ∈ [-1,1]^d,   g_i^z(z) = z^T Bz[i] z + cz[i]^T z - dz[i] ≤ 0
 
@@ -141,6 +158,34 @@ class GameProblem:
         """g_i(z) = z^T Bz[i] z + cz[i]^T z - dz[i],  shape (M,)."""
         return (np.einsum('i,nij,j->n', z, self.Bz, z)
                 + self.cz @ z - self.dz)
+
+    # ── Constraint subgradients (used by AlgRFS) ────────────────────────────
+
+    def constraint_subgrad_y(self, y: np.ndarray, idx: int) -> tuple[float, np.ndarray]:
+        """Evaluate y-constraint idx and return (g_value, full_subgradient_2d).
+
+        g_i(y)  = y^T B_i y + c_i^T y - d_i
+        ∇g_i(y) = 2 B_i y + c_i
+
+        The full 2d-subgradient has ∇g_i in the y-block and zeros in the z-block.
+        """
+        g = float(y @ self.By[idx] @ y + self.cy[idx] @ y - self.dy[idx])
+        grad = 2.0 * self.By[idx] @ y + self.cy[idx]
+        d_full = np.concatenate([grad, np.zeros(self.d)])
+        return g, d_full
+
+    def constraint_subgrad_z(self, z: np.ndarray, idx: int) -> tuple[float, np.ndarray]:
+        """Evaluate z-constraint idx and return (g_value, full_subgradient_2d).
+
+        g_i(z)  = z^T B_i z + c_i^T z - d_i
+        ∇g_i(z) = 2 B_i z + c_i
+
+        The full 2d-subgradient has zeros in the y-block and ∇g_i in the z-block.
+        """
+        g = float(z @ self.Bz[idx] @ z + self.cz[idx] @ z - self.dz[idx])
+        grad = 2.0 * self.Bz[idx] @ z + self.cz[idx]
+        d_full = np.concatenate([np.zeros(self.d), grad])
+        return g, d_full
 
     # ── Metrics ───────────────────────────────────────────────────────────────
 
@@ -314,3 +359,49 @@ class ProblemPaper(GameProblem):
             Q_i, _ = np.linalg.qr(M_rand[i])
             B[i]   = Q_i @ np.diag(lams[i]) @ Q_i.T
         return B
+
+
+class ProblemHighDim(GameProblem):
+    """
+    Higher-dimensional variant of ProblemPaper.
+
+    Same mathematical structure (symmetric PSD game matrix, quadratic
+    constraints with QR-generated PSD matrices), but the per-player
+    variable dimension d is configurable (default 10).
+
+    Saddle point y★ = z★ = 0.28 · 1_d  (strictly inside the box and
+    feasible due to the constraint generation).
+
+    Parameters
+    ----------
+    d     : int   — per-player variable dimension (default 10).
+    M     : int   — number of constraints per player (default 1000).
+    seed  : int   — random seed for reproducibility (default 46).
+    """
+
+    def __init__(self, d: int = 10, M: int = 1000, seed: int = 46) -> None:
+        super().__init__()
+        rng = np.random.default_rng(seed)
+
+        self.d           = d
+        self.M           = M
+        self.SIGMA_NOISE = 0.5
+
+        # Game matrix: symmetric PSD, eigenvalues ~ U[0, 4]
+        _lam     = rng.uniform(0, 4, self.d)
+        _Q, _    = np.linalg.qr(rng.standard_normal((self.d, self.d)))
+        self.A   = _Q @ np.diag(_lam) @ _Q.T
+
+        # Saddle point inside [-1, 1]^d
+        self.y_star = np.full(self.d, 0.28)
+        self.z_star = np.full(self.d, 0.28)
+
+        self.By = ProblemPaper._psd_matrices(rng, self.M, self.d, lam_max=2.0)
+        self.cy = rng.uniform(-10, -5, (self.M, self.d))
+        self.dy = rng.uniform(0, 1, self.M)
+
+        self.Bz = ProblemPaper._psd_matrices(rng, self.M, self.d, lam_max=2.0)
+        self.cz = rng.uniform(-10, -5, (self.M, self.d))
+        self.dz = rng.uniform(0, 1, self.M)
+
+        self._finalize()
